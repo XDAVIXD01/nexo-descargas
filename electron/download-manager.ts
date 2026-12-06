@@ -121,6 +121,7 @@ export class DownloadManager extends EventEmitter {
     item.waitingForHost = undefined;
     item.retryAt = undefined;
     this.changed();
+    void this.pump();
   }
 
   async retry(id: string): Promise<void> {
@@ -147,6 +148,7 @@ export class DownloadManager extends EventEmitter {
     this.clearRetry(id);
     if (deleteFile && item.savePath) await fs.rm(item.savePath, { force: true }).catch(() => undefined);
     this.changed();
+    void this.pump();
   }
 
   async clearCompleted(): Promise<void> {
@@ -184,6 +186,7 @@ export class DownloadManager extends EventEmitter {
   resumePending(): void {
     for (const item of this.store.downloads) this.logItem("info", "download.restored", item, { interrupted: Boolean(item.resumeOnLaunch), previousError: item.error });
     for (const item of this.store.downloads) {
+      if (item.status === "queued" && item.retryAttempt && isTransientNetworkError(item.error)) item.error = undefined;
       if (!isGofile(item.sourceUrl)) continue;
       if (item.status === "queued" && item.retryAt && item.retryAt > Date.now()) restoreGofileWait(item.retryAt, item.error);
       if (item.status === "error" && item.error) {
@@ -253,6 +256,8 @@ export class DownloadManager extends EventEmitter {
       item.status = "queued";
       item.retryAt = undefined;
       item.directUrl = undefined;
+      item.error = undefined;
+      this.logItem("info", "download.retry.ready", item);
       this.changed();
       void this.pump();
     }, delaySeconds * 1000);
@@ -319,10 +324,17 @@ export class DownloadManager extends EventEmitter {
       }
       if (updated) this.changed();
       while (true) {
-        const active = this.store.downloads.filter(item => ["resolving", "recovering", "downloading"].includes(item.status)).length;
+        // A partial transfer keeps its slot during a short retry delay. Do not
+        // start the next multi-GB file and leave the interrupted file behind.
+        // Host-wide cooldowns still allow downloads from other sites.
+        const reserved = this.store.downloads.filter(item => item.status === "retrying"
+          && item.downloadedBytes > 0 && this.retryTimers.has(item.id)
+          && !this.controllers.has(item.id) && !(isGofile(item.sourceUrl) && getGofileBlock())).length;
+        const active = this.controllers.size + reserved;
         const slots = Math.max(0, this.store.settings.concurrentDownloads - active);
         if (!slots) break;
-        const next = this.store.downloads.filter(item => item.status === "queued" && !(isGofile(item.sourceUrl) && getGofileBlock())).slice(0, slots);
+        const next = this.store.downloads.filter(item => item.status === "queued" && !this.controllers.has(item.id)
+          && !(isGofile(item.sourceUrl) && getGofileBlock())).slice(0, slots);
         if (!next.length) break;
         next.forEach(item => void this.run(item).finally(() => void this.pump()));
         break;

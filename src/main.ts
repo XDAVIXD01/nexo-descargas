@@ -85,11 +85,14 @@ const escapeHtml = (value: string): string =>
   value.replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[char]!);
 
 function statusLabel(item: DownloadItem): string {
-  if (item.waitingForHost) return item.retryAt ? "Esperando a GoFile…" : "Esperando acceso en GoFile";
+  if (item.waitingForHost) return item.retryAt
+    ? `Esperando a GoFile: ${formatDuration(Math.max(0, (item.retryAt - Date.now()) / 1000))}`
+    : "Esperando acceso en GoFile";
   if (item.status === "retrying") {
     const seconds = Math.max(1, Math.ceil(((item.retryAt || Date.now()) - Date.now()) / 1000));
     return `Reintentando en ${seconds} s`;
   }
+  if (item.status === "queued" && item.downloadedBytes > 0) return "Pendiente de reanudar";
   const labels: Record<string, string> = {
     checking: "Consultando nombre y tamaño…", queued: "En cola", resolving: "Preparando descarga…",
     recovering: "Recuperando punto de reanudación…", downloading: "Descargando",
@@ -283,3 +286,14 @@ document.querySelector("#save-settings")!.addEventListener("click", async () => 
 window.nexo.onState(next => { state = next; render(); });
 state = await window.nexo.getState();
 render();
+
+// Refresh only the countdown text, without rebuilding cards or interrupting
+// drag-and-drop while the queue is waiting for its next attempt.
+setInterval(() => {
+  for (const item of state.downloads) {
+    if (item.status !== "retrying" && !item.waitingForHost) continue;
+    const card = document.querySelector<HTMLElement>(`.download[data-id="${CSS.escape(item.id)}"]`);
+    const label = card?.querySelector<HTMLElement>(".meta span");
+    if (label) label.textContent = statusLabel(item);
+  }
+}, 1000);

@@ -102,6 +102,66 @@ describe("carpetas GoFile", () => {
 });
 
 describe("diagnóstico de descarga", () => {
+  it.each(["resume", "pause", "remove"])("reserva el turno del archivo parcial y permite %s", async action => {
+    const directory = await mkdtemp(path.join(tmpdir(), "nexo-retry-order-"));
+    const payload = Uint8Array.from({ length: 1000 }, (_value, index) => index % 251);
+    const requests: string[] = [];
+    let attempts = 0;
+    const resolveSpy = vi.spyOn(resolvers, "resolveLink").mockImplementation(async sourceUrl => {
+      const name = new URL(sourceUrl).pathname.slice(1);
+      return { sourceUrl, directUrl: `https://fixture.test/${name}`, fileName: `${name}.bin`, size: 1000, host: "Fixture" };
+    });
+    const fetchSpy = vi.spyOn(http, "fetch").mockImplementation(async (url, options) => {
+      requests.push(new URL(url).pathname);
+      if (url.endsWith("/first") && attempts++ === 0) {
+        return new Response(new ReadableStream({ start(controller) {
+          controller.enqueue(payload.subarray(0, 128));
+          setTimeout(() => controller.error(new Error("net::ERR_CONNECTION_RESET")), 30);
+        } }), { headers: { "content-length": "1000" } });
+      }
+      if (url.endsWith("/first")) {
+        expect(new Headers(options?.headers).get("range")).toBe("bytes=128-");
+        return new Response(payload.subarray(128), { status: 206, headers: { "content-length": "872", "content-range": "bytes 128-999/1000" } });
+      }
+      return new Response(payload, { headers: { "content-length": "1000" } });
+    });
+    let manager: DownloadManager | undefined;
+    try {
+      const store = new JsonStore(path.join(directory, "state.json"), {
+        downloadDirectory: directory, concurrentDownloads: 1, speedLimitKbps: 0, startAutomatically: false
+      });
+      store.schedule = () => undefined;
+      store.downloads.push(item("first"), item("second"));
+      manager = new DownloadManager(store);
+      const retrying = new Promise<void>(resolve => manager!.on("changed", state => {
+        if (state.downloads[0]?.status === "retrying") resolve();
+      }));
+      const complete = new Promise<void>(resolve => manager!.on("changed", state => {
+        if (state.downloads.find((entry: DownloadItem) => entry.id === "second")?.status === "completed") resolve();
+      }));
+      await manager.start("first");
+      await retrying;
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(requests).toEqual(["/first"]);
+      expect(store.downloads[1].status).toBe("queued");
+      if (action === "pause") manager.pause("first");
+      if (action === "remove") await manager.remove("first");
+      await complete;
+      expect(requests).toEqual(action === "resume" ? ["/first", "/first", "/second"] : ["/first", "/second"]);
+      expect(await readFile(path.join(directory, "second.bin"))).toEqual(Buffer.from(payload));
+      if (action === "resume") {
+        expect(await readFile(path.join(directory, "first.bin"))).toEqual(Buffer.from(payload));
+        expect(store.downloads[0].error).toBeUndefined();
+      } else {
+        expect((await readFile(path.join(directory, "first.bin"))).length).toBe(128);
+      }
+    } finally {
+      manager?.pause("first"); manager?.pause("second");
+      resolveSpy.mockRestore(); fetchSpy.mockRestore();
+      await rm(directory, { recursive: true, force: true });
+    }
+  }, 15000);
+
   it.each([true, false])("recupera errores guardados respetando inicio automático=%s y las pausas", async startAutomatically => {
     const directory = await mkdtemp(path.join(tmpdir(), "nexo-restart-retry-"));
     const payload = Uint8Array.from({ length: 1000 }, (_value, index) => index % 251);
