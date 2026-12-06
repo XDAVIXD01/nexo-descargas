@@ -14,6 +14,7 @@ declare global {
       updateSettings(patch: Partial<Settings>): Promise<Settings>;
       chooseDirectory(): Promise<string | undefined>;
       openPath(target: string): Promise<void>;
+      openLogs(): Promise<void>;
       onState(callback: (state: AppState) => void): () => void;
     };
   }

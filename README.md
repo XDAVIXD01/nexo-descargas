@@ -26,6 +26,14 @@ Cuando un servidor admite HTTP Range, la reanudación continúa directamente des
 
 En Windows, las preferencias se almacenan en `%APPDATA%\nexo-descargas\config.json`, con una copia de seguridad `config.json.bak`. El estado de la cola se conserva por separado en `state.json`.
 
+## Registros de diagnóstico
+
+Desde **Preferencias → Abrir carpeta de registros** o el menú del icono de la bandeja, se abre `%APPDATA%\nexo-descargas\logs`.
+
+El archivo `nexo.log` conserva los inicios y cierres, errores de la interfaz y del proceso principal, consultas fallidas, pausas, respuestas HTTP, puntos de reanudación y reintentos. Durante una transferencia registra el avance aproximadamente cada 30 segundos. Cada línea es un evento JSON con fecha UTC y un identificador de sesión; cada descarga se identifica por su ID y nombre.
+
+El historial se mantiene al reiniciar y rota automáticamente: hasta 5 MB por archivo, con tres archivos anteriores (`nexo.log.1` a `nexo.log.3`), unos 20 MB en total. Los tokens, contraseñas, cookies, cabeceras y rutas completas de enlaces se ocultan. Los nombres de archivo y datos técnicos sí aparecen. Los registros son locales y no se envían automáticamente. Para revisar un fallo, comparte `nexo.log` y las copias anteriores disponibles. Los errores ocurridos antes de instalar esta versión no pueden reconstruirse; se registra el estado que siga guardado en la cola.
+
 ## Desarrollo
 
 Requiere Node.js 20 o superior.

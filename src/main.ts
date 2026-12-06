@@ -54,6 +54,7 @@ app.innerHTML = `
         <label class="field">Límite de velocidad (KB/s)<input id="speed-limit" type="number" min="0"><small>0 significa sin límite</small></label>
       </div>
       <label class="check"><input id="autostart" type="checkbox"> Iniciar automáticamente al añadir</label>
+      <label class="field">Diagnóstico<small class="log-help">Historial de errores y descargas para revisar problemas.</small><button type="button" class="ghost" id="open-logs">Abrir carpeta de registros</button></label>
       <div class="dialog-actions"><button value="cancel">Cancelar</button><button value="default" class="primary" id="save-settings">Guardar cambios</button></div>
     </form>
   </dialog>
@@ -262,6 +263,11 @@ document.querySelector("#settings-btn")!.addEventListener("click", () => {
 document.querySelector("#browse")!.addEventListener("click", async () => {
   const directory = await window.nexo.chooseDirectory();
   if (directory) (document.querySelector("#directory") as HTMLInputElement).value = directory;
+});
+
+document.querySelector("#open-logs")!.addEventListener("click", async () => {
+  try { await window.nexo.openLogs(); }
+  catch (error: any) { toast(error?.message || "No se pudo abrir la carpeta de registros", true); }
 });
 document.querySelector("#save-settings")!.addEventListener("click", async () => {
   await window.nexo.updateSettings({

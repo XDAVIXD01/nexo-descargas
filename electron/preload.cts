@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld("nexo", {
   updateSettings: (patch: Record<string, unknown>) => ipcRenderer.invoke("settings:update", patch),
   chooseDirectory: () => ipcRenderer.invoke("directory:choose"),
   openPath: (target: string) => ipcRenderer.invoke("path:open", target),
+  openLogs: () => ipcRenderer.invoke("logs:open"),
   onState: (callback: (state: unknown) => void) => {
     const listener = (_event: unknown, state: unknown) => callback(state);
     ipcRenderer.on("state:changed", listener);

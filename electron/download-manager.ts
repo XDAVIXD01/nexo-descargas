@@ -8,6 +8,7 @@ import { JsonStore } from "./store.js";
 import { BrowserVerificationRequiredError, extractSupportedUrls, resolveLink, supportsUrl, unwrapUrl } from "./resolvers.js";
 import { fetch } from "./http-client.js";
 import { expandGofile, isGofile } from "./gofile.js";
+import { diagnostics, type DiagnosticLogger } from "./logger.js";
 
 class DownloadHttpError extends Error {
   constructor(readonly status: number) {
@@ -33,7 +34,7 @@ export class DownloadManager extends EventEmitter {
   private retryTimers = new Map<string, NodeJS.Timeout>();
   private pumping = false;
 
-  constructor(private readonly store: JsonStore) {
+  constructor(private readonly store: JsonStore, private readonly logger: DiagnosticLogger = diagnostics) {
     super();
   }
 
@@ -60,6 +61,7 @@ export class DownloadManager extends EventEmitter {
           const files = await expandGofile(sourceUrl);
           candidates.push(...files.map(resolved => ({ sourceUrl: resolved.sourceUrl, resolved })));
         } catch (error: any) {
+          this.logger.log("error", "folder.inspect.failed", { host: "GoFile", error });
           result.rejected.push({ url: sourceUrl, reason: error?.message || "No se pudo consultar GoFile" });
         }
       } else candidates.push({ sourceUrl });
@@ -81,11 +83,13 @@ export class DownloadManager extends EventEmitter {
         addedAt: Date.now()
       };
       this.store.downloads.push(item);
+      this.logItem("info", "download.added", item);
       if (!resolved) addedItems.push(item);
       result.added++;
     }
     this.changed();
     addedItems.forEach(item => void this.inspect(item));
+    this.logger.log("info", "queue.add", { added: result.added, rejected: result.rejected.map(entry => ({ reason: entry.reason })) });
     if (this.store.settings.startAutomatically) void this.pump();
     return result;
   }
@@ -94,6 +98,7 @@ export class DownloadManager extends EventEmitter {
     const item = this.find(id);
     if (!item || item.status === "completed" || item.status === "downloading") return;
     this.clearRetry(id);
+    this.logItem("info", "download.start.requested", item);
     item.status = "queued";
     item.error = undefined;
     this.changed();
@@ -103,6 +108,7 @@ export class DownloadManager extends EventEmitter {
   pause(id: string): void {
     const item = this.find(id);
     if (!item) return;
+    this.logItem("info", "download.pause.requested", item);
     this.controllers.get(id)?.abort();
     this.clearRetry(id);
     if (item.status !== "completed") item.status = "paused";
@@ -113,6 +119,7 @@ export class DownloadManager extends EventEmitter {
   async retry(id: string): Promise<void> {
     const item = this.find(id);
     if (!item) return;
+    this.logItem("info", "download.retry.requested", item);
     this.clearRetry(id);
     item.status = "queued";
     item.error = undefined;
@@ -127,6 +134,7 @@ export class DownloadManager extends EventEmitter {
     const index = this.store.downloads.findIndex(item => item.id === id);
     if (index < 0) return;
     const [item] = this.store.downloads.splice(index, 1);
+    this.logItem("info", "download.removed", item, { deleteFile });
     this.controllers.get(id)?.abort();
     this.clearRetry(id);
     if (deleteFile && item.savePath) await fs.rm(item.savePath, { force: true }).catch(() => undefined);
@@ -156,12 +164,17 @@ export class DownloadManager extends EventEmitter {
 
   updateSettings(patch: Partial<Settings>): Settings {
     const settings = this.store.setSettings(patch);
+    this.logger.log("info", "settings.saved", {
+      concurrentDownloads: settings.concurrentDownloads, speedLimitKbps: settings.speedLimitKbps,
+      startAutomatically: settings.startAutomatically, directoryChanged: Boolean(patch.downloadDirectory)
+    });
     void this.pump();
     this.changed();
     return settings;
   }
 
   resumePending(): void {
+    for (const item of this.store.downloads) this.logItem("info", "download.restored", item, { interrupted: Boolean(item.resumeOnLaunch), previousError: item.error });
     const wasInterrupted = this.store.downloads.some(item => item.resumeOnLaunch);
     this.store.downloads.forEach(item => { item.resumeOnLaunch = undefined; });
     if (this.store.settings.startAutomatically || wasInterrupted) void this.pump();
@@ -169,6 +182,13 @@ export class DownloadManager extends EventEmitter {
 
   private find(id: string): DownloadItem | undefined {
     return this.store.downloads.find(item => item.id === id);
+  }
+
+  private logItem(level: "info" | "warn" | "error", event: string, item: DownloadItem, extra: Record<string, unknown> = {}): void {
+    this.logger.log(level, event, {
+      id: item.id, name: item.name, host: item.host, status: item.status,
+      downloadedBytes: item.downloadedBytes, totalBytes: item.totalBytes, ...extra
+    });
   }
 
   private changed(): void {
@@ -199,6 +219,7 @@ export class DownloadManager extends EventEmitter {
     item.retryAt = Date.now() + delaySeconds * 1000;
     item.status = "retrying";
     item.error = `${error?.message || "Fallo de red"}. Reintentando automáticamente`;
+    this.logItem("warn", "download.retry.scheduled", item, { attempt, delaySeconds, error });
     this.clearRetry(item.id);
     const timer = setTimeout(() => {
       this.retryTimers.delete(item.id);
@@ -224,8 +245,10 @@ export class DownloadManager extends EventEmitter {
         status: "queued" as const,
         error: undefined
       });
+      this.logItem("info", "download.metadata", item);
     } catch (error: any) {
       if (!this.find(item.id)) return;
+      this.logItem("error", "download.inspect.failed", item, { error });
       if (error instanceof BrowserVerificationRequiredError && error.resolved) {
         const resolved = error.resolved;
         Object.assign(item, {
@@ -267,6 +290,7 @@ export class DownloadManager extends EventEmitter {
     let outputError: Error | undefined;
     try {
       item.status = "resolving";
+      this.logItem("info", "download.resolving", item, { attempt: (item.retryAttempt || 0) + 1 });
       this.changed();
       const resolved = await resolveLink(item.sourceUrl);
       if (controller.signal.aborted) return;
@@ -283,6 +307,7 @@ export class DownloadManager extends EventEmitter {
         existing = (await fs.stat(item.savePath)).size;
       } catch {}
       item.downloadedBytes = existing;
+      this.logItem("info", "download.request", item, { resumeFrom: existing, server: new URL(resolved.directUrl).hostname });
       const headers: Record<string, string> = { ...(resolved.headers || {}) };
       if (existing > 0) headers.range = `bytes=${existing}-`;
       let response = await fetch(resolved.directUrl, {
@@ -290,11 +315,16 @@ export class DownloadManager extends EventEmitter {
         headers,
         signal: controller.signal
       });
+      this.logItem("info", "download.response", item, {
+        httpStatus: response.status, contentLength: response.headers.get("content-length"),
+        contentRange: response.headers.get("content-range"), contentType: response.headers.get("content-type")
+      });
       if (response.status === 416 && item.totalBytes && existing >= item.totalBytes) {
         item.status = "completed";
         item.downloadedBytes = item.totalBytes;
         item.speed = 0;
         item.error = undefined;
+        this.logItem("info", "download.completed", item, { alreadyOnDisk: true });
         return;
       }
       if (!response.ok && response.status !== 206) throw new DownloadHttpError(response.status);
@@ -306,6 +336,7 @@ export class DownloadManager extends EventEmitter {
         : contentLength || item.totalBytes;
       item.recoveryBytesRemaining = bytesToSkip || undefined;
       item.status = bytesToSkip ? "recovering" : "downloading";
+      this.logItem("info", "download.transfer.started", item, { serverSupportsResume, bytesToSkip });
       this.changed();
 
       output = createWriteStream(item.savePath, { flags: existing ? "a" : "w" });
@@ -318,6 +349,7 @@ export class DownloadManager extends EventEmitter {
       const transferStartedAt = Date.now();
       let networkBytes = 0;
       let lastUiUpdate = transferStartedAt;
+      let lastLogUpdate = transferStartedAt;
       let samples = [{ at: transferStartedAt, bytes: networkBytes }];
       while (true) {
         const { done, value } = await reader.read();
@@ -346,6 +378,10 @@ export class DownloadManager extends EventEmitter {
           if (delay > 1) await new Promise(resolve => setTimeout(resolve, delay));
         }
         const now = Date.now();
+        if (now - lastLogUpdate >= 30_000) {
+          this.logItem("info", "download.progress", item, { networkBytes, recoveryBytesRemaining: item.recoveryBytesRemaining });
+          lastLogUpdate = now;
+        }
         samples.push({ at: now, bytes: networkBytes });
         samples = samples.filter(sample => sample.at >= now - 5000);
         if (now - lastUiUpdate >= 1000) {
@@ -373,6 +409,7 @@ export class DownloadManager extends EventEmitter {
       item.recoveryBytesRemaining = undefined;
       item.error = undefined;
       if (!item.totalBytes) item.totalBytes = item.downloadedBytes;
+      this.logItem("info", "download.completed", item);
     } catch (error: any) {
       output?.destroy();
       output = undefined;
@@ -388,6 +425,9 @@ export class DownloadManager extends EventEmitter {
         item.error = error?.message || "Error desconocido";
       }
       item.speed = 0;
+      this.logItem(item.status === "paused" ? "info" : "error", "download.interrupted", item, {
+        error: outputError || error, retryable: this.isRetryable(error), retryScheduled: item.status === "retrying"
+      });
     } finally {
       this.controllers.delete(item.id);
       this.changed();
