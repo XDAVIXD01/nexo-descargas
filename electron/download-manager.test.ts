@@ -5,6 +5,8 @@ import { JsonStore } from "./store.js";
 import type { DownloadItem } from "./types.js";
 import * as resolvers from "./resolvers.js";
 import * as http from "./http-client.js";
+import * as gofile from "./gofile.js";
+import { GofileError } from "./gofile-client.js";
 import { FileLogger } from "./logger.js";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -24,6 +26,45 @@ const item = (id: string): DownloadItem => ({
   downloadedBytes: 0,
   speed: 0,
   addedAt: 0
+});
+
+describe("espera compartida de GoFile", () => {
+  it.each(["rate", "premium"])("el bloqueo %s no recorre la cola y permite otros hosts", async kind => {
+    vi.useFakeTimers();
+    let blocked: ReturnType<typeof gofile.getGofileBlock> = {
+      until: kind === "rate" ? Date.now() + 120_000 : Infinity,
+      error: new GofileError(kind === "rate" ? "GOFILE_RATE_LIMIT" : "GOFILE_PREMIUM", "Espera de GoFile", kind === "rate", 120_000)
+    };
+    const blockSpy = vi.spyOn(gofile, "getGofileBlock").mockImplementation(() => blocked);
+    const retrySpy = vi.spyOn(gofile, "retryGofile").mockImplementation(() => { if (blocked?.until === Infinity) blocked = undefined; });
+    const resolveSpy = vi.spyOn(resolvers, "resolveLink").mockRejectedValue(new Error("fixture permanent error"));
+    try {
+      const store = new JsonStore("work/unused-host-gate.json", {
+        downloadDirectory: "work", concurrentDownloads: 1, speedLimitKbps: 0, startAutomatically: false
+      });
+      store.schedule = () => undefined;
+      store.downloads.push({ ...item("gofile"), sourceUrl: "https://gofile.io/d/folder#file=a" }, item("other"));
+      const manager = new DownloadManager(store);
+      await manager.start("other");
+      await vi.waitFor(() => expect(store.downloads[1].status).toBe("error"));
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
+      expect(store.downloads[0].waitingForHost).toBe(true);
+      expect(store.downloads[0].status).toBe("queued");
+      await vi.advanceTimersByTimeAsync(119_999);
+      expect(resolveSpy).toHaveBeenCalledTimes(1);
+      if (kind === "rate") {
+        blocked = undefined;
+        await vi.advanceTimersByTimeAsync(1);
+      } else {
+        await manager.start("gofile");
+      }
+      await vi.waitFor(() => expect(store.downloads[0].status).toBe("error"));
+      expect(resolveSpy).toHaveBeenCalledTimes(2);
+    } finally {
+      blockSpy.mockRestore(); retrySpy.mockRestore(); resolveSpy.mockRestore();
+      vi.clearAllTimers(); vi.useRealTimers();
+    }
+  });
 });
 
 describe("carpetas GoFile", () => {

@@ -8,7 +8,8 @@ import type { AddResult, DownloadItem, Settings } from "./types.js";
 import { JsonStore } from "./store.js";
 import { BrowserVerificationRequiredError, extractSupportedUrls, resolveLink, supportsUrl, unwrapUrl } from "./resolvers.js";
 import { fetch } from "./http-client.js";
-import { expandGofile, isGofile } from "./gofile.js";
+import { expandGofile, isGofile, getGofileBlock, invalidateGofile, retryGofile, noteGofileFailure, restoreGofileWait } from "./gofile.js";
+import { GofileError, gofileError } from "./gofile-client.js";
 import { diagnostics, type DiagnosticLogger } from "./logger.js";
 import { isTransientNetworkError } from "./network-errors.js";
 
@@ -35,6 +36,7 @@ export class DownloadManager extends EventEmitter {
   private controllers = new Map<string, AbortController>();
   private retryTimers = new Map<string, NodeJS.Timeout>();
   private pumping = false;
+  private gofileWakeTimer?: NodeJS.Timeout;
 
   constructor(private readonly store: JsonStore, private readonly logger: DiagnosticLogger = diagnostics) {
     super();
@@ -99,6 +101,7 @@ export class DownloadManager extends EventEmitter {
   async start(id: string): Promise<void> {
     const item = this.find(id);
     if (!item || item.status === "completed" || item.status === "downloading") return;
+    if (isGofile(item.sourceUrl)) retryGofile();
     this.clearRetry(id);
     this.logItem("info", "download.start.requested", item);
     item.status = "queued";
@@ -115,6 +118,8 @@ export class DownloadManager extends EventEmitter {
     this.clearRetry(id);
     if (item.status !== "completed") item.status = "paused";
     item.speed = 0;
+    item.waitingForHost = undefined;
+    item.retryAt = undefined;
     this.changed();
   }
 
@@ -122,6 +127,7 @@ export class DownloadManager extends EventEmitter {
     const item = this.find(id);
     if (!item) return;
     this.logItem("info", "download.retry.requested", item);
+    if (isGofile(item.sourceUrl)) retryGofile();
     this.clearRetry(id);
     item.status = "queued";
     item.error = undefined;
@@ -177,9 +183,17 @@ export class DownloadManager extends EventEmitter {
 
   resumePending(): void {
     for (const item of this.store.downloads) this.logItem("info", "download.restored", item, { interrupted: Boolean(item.resumeOnLaunch), previousError: item.error });
+    for (const item of this.store.downloads) {
+      if (!isGofile(item.sourceUrl)) continue;
+      if (item.status === "queued" && item.retryAt && item.retryAt > Date.now()) restoreGofileWait(item.retryAt, item.error);
+      if (item.status === "error" && item.error) {
+        const mapped = gofileError(item.error);
+        if (mapped.code !== "GOFILE_ACCESS") item.error = mapped.message;
+      }
+    }
     if (this.store.settings.startAutomatically) {
       for (const item of this.store.downloads) {
-        if (item.status === "error" && isTransientNetworkError(item.error)) {
+        if (item.status === "error" && (isTransientNetworkError(item.error) || (isGofile(item.sourceUrl) && gofileError(item.error).retryable))) {
           this.logItem("info", "download.network-error.recovered", item);
           item.status = "queued";
           item.error = undefined;
@@ -216,6 +230,7 @@ export class DownloadManager extends EventEmitter {
   }
 
   private isRetryable(error: any): boolean {
+    if (error instanceof GofileError) return error.retryable;
     if (error instanceof DownloadHttpError) {
       return [401, 403, 408, 409, 425, 429].includes(error.status) || error.status >= 500;
     }
@@ -225,7 +240,7 @@ export class DownloadManager extends EventEmitter {
 
   private queueRetry(item: DownloadItem, error: any): void {
     const attempt = (item.retryAttempt || 0) + 1;
-    const delaySeconds = Math.min(60, 5 * 2 ** Math.min(attempt - 1, 4));
+    const delaySeconds = Math.max(Math.min(60, 5 * 2 ** Math.min(attempt - 1, 4)), error instanceof GofileError ? Math.ceil(error.retryAfterMs / 1000) : 0);
     item.retryAttempt = attempt;
     item.retryAt = Date.now() + delaySeconds * 1000;
     item.status = "retrying";
@@ -280,11 +295,34 @@ export class DownloadManager extends EventEmitter {
     if (this.pumping) return;
     this.pumping = true;
     try {
+      clearTimeout(this.gofileWakeTimer);
+      const blocked = getGofileBlock();
+      let waiting = false;
+      let updated = false;
+      for (const item of this.store.downloads) {
+        if (item.status !== "queued" || !isGofile(item.sourceUrl)) continue;
+        if (blocked) {
+          waiting = true;
+          if (!item.waitingForHost || item.error !== blocked.error.message) updated = true;
+          item.waitingForHost = true;
+          item.error = blocked.error.message;
+          item.retryAt = Number.isFinite(blocked.until) ? blocked.until : undefined;
+        } else if (item.waitingForHost) {
+          item.waitingForHost = undefined;
+          item.error = undefined;
+          item.retryAt = undefined;
+          updated = true;
+        }
+      }
+      if (waiting && blocked && Number.isFinite(blocked.until)) {
+        this.gofileWakeTimer = setTimeout(() => void this.pump(), Math.max(100, blocked.until - Date.now()));
+      }
+      if (updated) this.changed();
       while (true) {
         const active = this.store.downloads.filter(item => ["resolving", "recovering", "downloading"].includes(item.status)).length;
         const slots = Math.max(0, this.store.settings.concurrentDownloads - active);
         if (!slots) break;
-        const next = this.store.downloads.filter(item => item.status === "queued").slice(0, slots);
+        const next = this.store.downloads.filter(item => item.status === "queued" && !(isGofile(item.sourceUrl) && getGofileBlock())).slice(0, slots);
         if (!next.length) break;
         next.forEach(item => void this.run(item).finally(() => void this.pump()));
         break;
@@ -301,6 +339,9 @@ export class DownloadManager extends EventEmitter {
     let outputError: Error | undefined;
     try {
       item.status = "resolving";
+      item.error = undefined;
+      item.retryAt = undefined;
+      item.waitingForHost = undefined;
       this.logItem("info", "download.resolving", item, { attempt: (item.retryAttempt || 0) + 1 });
       this.changed();
       const resolved = await resolveLink(item.sourceUrl);
@@ -330,6 +371,17 @@ export class DownloadManager extends EventEmitter {
         httpStatus: response.status, contentLength: response.headers.get("content-length"),
         contentRange: response.headers.get("content-range"), contentType: response.headers.get("content-type")
       });
+      if (isGofile(item.sourceUrl)) {
+        if ([401, 403].includes(response.status)) invalidateGofile(item.sourceUrl);
+        if (response.status === 429) {
+          const header = response.headers.get("retry-after");
+          const wait = header ? (/^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now()) : 0;
+          const failure = gofileError({ httpStatus: 429 });
+          if (Number.isFinite(wait)) failure.retryAfterMs = Math.max(failure.retryAfterMs, wait);
+          await response.body?.cancel();
+          throw noteGofileFailure(failure);
+        }
+      }
       if (response.status === 416 && item.totalBytes && existing >= item.totalBytes) {
         item.status = "completed";
         item.downloadedBytes = item.totalBytes;

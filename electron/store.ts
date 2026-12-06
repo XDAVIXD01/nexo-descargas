@@ -44,7 +44,9 @@ export class JsonStore {
           status: interrupted ? "queued" : item.status,
           downloadedBytes,
           speed: 0,
-          retryAt: undefined,
+          retryAt: ["retrying", "queued"].includes(item.status)
+            && /^https?:\/\/(?:www\.)?gofile\.io\//i.test(item.sourceUrl)
+            && (item.retryAt || 0) > Date.now() ? item.retryAt : undefined,
           resumeOnLaunch: interrupted,
           recoveryBytesRemaining: undefined
         } as DownloadItem;

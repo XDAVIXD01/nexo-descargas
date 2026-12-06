@@ -85,6 +85,7 @@ const escapeHtml = (value: string): string =>
   value.replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" })[char]!);
 
 function statusLabel(item: DownloadItem): string {
+  if (item.waitingForHost) return item.retryAt ? "Esperando a GoFile…" : "Esperando acceso en GoFile";
   if (item.status === "retrying") {
     const seconds = Math.max(1, Math.ceil(((item.retryAt || Date.now()) - Date.now()) / 1000));
     return `Reintentando en ${seconds} s`;

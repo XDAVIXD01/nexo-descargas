@@ -13,6 +13,23 @@ afterEach(async () => {
 });
 
 describe("recuperación persistente", () => {
+  it("conserva la espera futura de GoFile sin reactivar una pausa manual", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "nexo-host-wait-"));
+    temporaryDirectories.push(directory);
+    const file = path.join(directory, "state.json");
+    const retryAt = Date.now() + 120_000;
+    const defaults = { downloadDirectory: directory, concurrentDownloads: 1, speedLimitKbps: 0, startAutomatically: true };
+    await fs.writeFile(file, JSON.stringify({ downloads: ["retrying", "queued", "paused"].map((status, index) => ({
+      id: String(index), name: "test.rar", host: "GoFile", sourceUrl: "https://gofile.io/d/folder",
+      status, downloadedBytes: 0, speed: 0, addedAt: 0, retryAt, error: "GoFile: error-rateLimit"
+    })), settings: defaults }));
+    const store = new JsonStore(file, defaults);
+    await store.load();
+    expect(store.downloads[0]).toMatchObject({ status: "queued", retryAt });
+    expect(store.downloads[1]).toMatchObject({ status: "queued", retryAt });
+    expect(store.downloads[2]).toMatchObject({ status: "paused", retryAt: undefined });
+  });
+
   it("recupera el tamaño real de un archivo parcial y conserva preferencias", async () => {
     const directory = await fs.mkdtemp(path.join(os.tmpdir(), "nexo-store-"));
     temporaryDirectories.push(directory);

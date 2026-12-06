@@ -32,7 +32,7 @@ async function main() {
       store.schedule = () => {};
       const manager = new DownloadManager(store);
       const added = await manager.add(process.argv[2]);
-      assert.ok(added.added > 0);
+      assert.ok(added.added > 0, added.rejected.map(entry => entry.reason).join('; '));
       assert.equal(added.rejected.length, 0);
       assert.ok(store.downloads.every(file => file.host === 'GoFile' && file.totalBytes > 0 && file.status === 'queued'));
       const duplicate = await manager.add(process.argv[2]);

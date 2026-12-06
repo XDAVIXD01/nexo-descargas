@@ -27,6 +27,7 @@ export interface DownloadItem {
   retryAt?: number;
   resumeOnLaunch?: boolean;
   recoveryBytesRemaining?: number;
+  waitingForHost?: boolean;
 }
 
 export interface Settings {

@@ -16,7 +16,9 @@ Gestor de descargas de escritorio para Windows, pensado para enlaces públicos d
 
 Incluye cola persistente y reordenable, descargas simultáneas, pausa y reanudación mediante HTTP Range, reintentos automáticos, medición suavizada de velocidad, tiempos estimados, límite de velocidad, búsqueda, detección de duplicados, extracción de enlaces reales desde wrappers tipo `ouo.io?s=...` y un instalador NSIS.
 
-Al pegar una carpeta pública de GoFile, se añaden sus archivos y subcarpetas a la cola con nombre y tamaño, en el orden publicado por el sitio. La sesión de invitado se gestiona mediante la web de GoFile en un navegador interno sin acceso a Node.js; los enlaces se renuevan al reanudar. Los contenidos privados o protegidos muestran un error explicativo.
+Al pegar una carpeta pública de GoFile, se añaden sus archivos y subcarpetas a la cola con nombre y tamaño, en el orden publicado por el sitio. La sesión de invitado se gestiona mediante la web de GoFile en un navegador interno sin acceso a Node.js. Se reutilizan el navegador y el listado durante 15 minutos; las partes se resuelven desde la carpeta, sin abrir una página ni consultar la API por cada archivo. Los enlaces se renuevan al caducar la caché o si el servidor los rechaza.
+
+Si GoFile limita las consultas (HTTP 429 o `error-rateLimit`), toda su cola espera al menos dos minutos; las esperas aumentan si persiste el límite. Los fallos al cargar componentes de la web esperan un minuto antes de reintentar. Los demás hosts pueden continuar. `error-notPremium` muestra un mensaje de acceso y detiene nuevas consultas a GoFile hasta un reintento explícito: el programa no puede conceder Premium ni eludir las restricciones del sitio. Las descargas parciales y las partes en espera se conservan.
 
 Al cerrar la ventana, NexoDescargas permanece en la bandeja del sistema para que las transferencias continúen. La opción **Salir completamente** está disponible en el menú del icono de la bandeja.
 
