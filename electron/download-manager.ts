@@ -2,13 +2,15 @@ import { createWriteStream, existsSync } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
+import { finished } from "node:stream/promises";
 import type { AddResult, DownloadItem, Settings } from "./types.js";
 import { JsonStore } from "./store.js";
 import { BrowserVerificationRequiredError, extractSupportedUrls, resolveLink, supportsUrl, unwrapUrl } from "./resolvers.js";
 import { fetch } from "./http-client.js";
 import { expandGofile, isGofile } from "./gofile.js";
 import { diagnostics, type DiagnosticLogger } from "./logger.js";
+import { isTransientNetworkError } from "./network-errors.js";
 
 class DownloadHttpError extends Error {
   constructor(readonly status: number) {
@@ -175,6 +177,17 @@ export class DownloadManager extends EventEmitter {
 
   resumePending(): void {
     for (const item of this.store.downloads) this.logItem("info", "download.restored", item, { interrupted: Boolean(item.resumeOnLaunch), previousError: item.error });
+    if (this.store.settings.startAutomatically) {
+      for (const item of this.store.downloads) {
+        if (item.status === "error" && isTransientNetworkError(item.error)) {
+          this.logItem("info", "download.network-error.recovered", item);
+          item.status = "queued";
+          item.error = undefined;
+          item.directUrl = undefined;
+          item.retryAt = undefined;
+        }
+      }
+    }
     const wasInterrupted = this.store.downloads.some(item => item.resumeOnLaunch);
     this.store.downloads.forEach(item => { item.resumeOnLaunch = undefined; });
     if (this.store.settings.startAutomatically || wasInterrupted) void this.pump();
@@ -207,9 +220,7 @@ export class DownloadManager extends EventEmitter {
       return [401, 403, 408, 409, 425, 429].includes(error.status) || error.status >= 500;
     }
     if (error instanceof TransientDownloadError) return true;
-    const code = String(error?.code || error?.cause?.code || "");
-    const message = String(error?.message || "");
-    return /ECONN|ETIMEDOUT|ENET|EAI_AGAIN|UND_ERR|fetch failed|socket|network/i.test(`${code} ${message}`);
+    return isTransientNetworkError(error);
   }
 
   private queueRetry(item: DownloadItem, error: any): void {
@@ -368,7 +379,7 @@ export class DownloadManager extends EventEmitter {
           }
         }
         if (writable.byteLength > 0) {
-          if (!output.write(writable)) await new Promise<void>(resolve => output!.once("drain", resolve));
+          if (!output.write(writable)) await once(output, "drain", { signal: controller.signal });
           item.downloadedBytes += writable.byteLength;
         }
         const limit = this.store.settings.speedLimitKbps * 1024;
@@ -411,8 +422,18 @@ export class DownloadManager extends EventEmitter {
       if (!item.totalBytes) item.totalBytes = item.downloadedBytes;
       this.logItem("info", "download.completed", item);
     } catch (error: any) {
-      output?.destroy();
-      output = undefined;
+      if (output) {
+        // Flush accepted chunks and wait for the handle to close before retrying
+        // or reopening the partial file. A disk failure still stays permanent.
+        const closed = finished(output, { cleanup: true }).catch(writeError => { outputError ||= writeError; });
+        if (outputError || output.destroyed) output.destroy();
+        else output.end();
+        await closed;
+        output = undefined;
+        if (item.savePath) {
+          try { item.downloadedBytes = (await fs.stat(item.savePath)).size; } catch {}
+        }
+      }
       if (outputError) {
         item.status = "error";
         item.error = `No se pudo escribir el archivo: ${outputError.message}`;
